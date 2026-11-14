@@ -1,0 +1,760 @@
+/**
+ * Node.js-only instrumentation logic.
+ *
+ * Separated from instrumentation.ts so that Turbopack's Edge bundler
+ * does not trace into Node.js-only modules (fs, path, os, better-sqlite3, etc.)
+ * and emit spurious "not supported in Edge Runtime" warnings.
+ */
+
+import { markServerReady, markServerStarting } from "@/lib/serverLifecycle";
+
+function getRandomBytes(byteLength: number): Uint8Array {
+  const bytes = new Uint8Array(byteLength);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytes;
+}
+
+function toBase64(bytes: Uint8Array): string {
+  return btoa(String.fromCodePoint(...bytes));
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Rename a Node process title so OmniRoute is identifiable in `ps`/`htop`
+ * instead of the generic Next.js standalone server name.
+ *
+ * Only rewrites titles that start with "next-server", preserving any
+ * trailing suffix (e.g. " (v16.2.9)"). Every other title — including one
+ * that has already been renamed, or one that merely contains
+ * "next-server" elsewhere — passes through unchanged. Empty/undefined-safe.
+ */
+export function renameProcessTitle(currentTitle: string): string {
+  if (!currentTitle) return currentTitle;
+  if (!currentTitle.startsWith("next-server")) return currentTitle;
+  return `omniroute${currentTitle.slice("next-server".length)}`;
+}
+
+/**
+ * Normalize boot failures before they leave the instrumentation hook.
+ *
+ * Next.js annotates rejected instrumentation errors by assigning to their
+ * `message` property. Some SQLite adapters can throw a primitive string (for
+ * example, `Database closed`), so propagating it directly masks the database
+ * failure with a TypeError. Always return a real Error for the framework.
+ */
+export function normalizeBootError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+const TRANSIENT_DB_CLOSED_RE = /database\s*(connection\s*)?(is\s*)?closed/i;
+
+/**
+ * Initialize the database before startup reaches any database-backed service.
+ * A single transient closed-adapter error is retried after the adapter cache
+ * has been refreshed; all other failures are logged and propagated.
+ */
+export async function ensureDbReadyForBoot(
+  ensureDbInitializedFn?: () => Promise<void>
+): Promise<void> {
+  const ensureDbInitialized =
+    ensureDbInitializedFn ?? (await import("@/lib/db/core")).ensureDbInitialized;
+
+  try {
+    await ensureDbInitialized();
+  } catch (err: unknown) {
+    const normalized = normalizeBootError(err);
+    if (!TRANSIENT_DB_CLOSED_RE.test(normalized.message)) {
+      console.error("[STARTUP] Fatal: Database driver initialization failed:", normalized.message);
+      throw normalized;
+    }
+
+    console.warn(
+      "[STARTUP] Database was closed by a prior reload/shutdown — retrying with a fresh connection (#6560):",
+      normalized.message
+    );
+    try {
+      await ensureDbInitialized();
+    } catch (retryErr: unknown) {
+      const normalizedRetryErr = normalizeBootError(retryErr);
+      console.error(
+        "[STARTUP] Fatal: Database driver initialization failed after retry:",
+        normalizedRetryErr.message
+      );
+      throw normalizedRetryErr;
+    }
+  }
+}
+
+function isBackgroundServicesDisabled(): boolean {
+  const raw = process.env.OMNIROUTE_DISABLE_BACKGROUND_SERVICES;
+  if (!raw) return false;
+  return new Set(["1", "true", "yes", "on"]).has(raw.trim().toLowerCase());
+}
+
+/**
+ * Has the operator opted in to OTel export AND the SDK isn't explicitly
+ * disabled? Mirrors `isOtelEnabled()` from the open-sse facade but
+ * available in this file before the facade is imported.
+ */
+function isOtelOptIn(): boolean {
+  const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  if (!endpoint) return false;
+  const disabled = process.env.OTEL_SDK_DISABLED?.trim().toLowerCase();
+  if (disabled === "true" || disabled === "1" || disabled === "yes" || disabled === "on") {
+    return false;
+  }
+  return true;
+}
+
+/** B10 — Idempotency latch for `initOtel`. Survives across calls in the same process. */
+let __otelInitAttempted = false;
+/** B10 — Result of the first `initOtel` call (or `null` if not yet attempted). */
+let __otelInitResult: boolean | null = null;
+
+/** Idempotency latch for `initOtelMeter`. */
+let __otelMeterInitAttempted = false;
+let __otelMeterInitResult: boolean | null = null;
+
+/**
+ * B10 (test-only) — Reset the idempotency latch so `initOtel` can run again.
+ * Production code should never call this. Exported only so vitest's
+ * `beforeEach` can re-attempt init under different env-var permutations.
+ */
+export function __resetOtelInitForTests(): void {
+  __otelInitAttempted = false;
+  __otelInitResult = null;
+  __otelMeterInitAttempted = false;
+  __otelMeterInitResult = null;
+}
+
+/**
+ * B10 — Initialize the OpenTelemetry Node SDK if the operator has set
+ * `OTEL_EXPORTER_OTLP_ENDPOINT`. Otherwise this is a no-op (the dispatcher
+ * path is unaffected, all `getTracer(name)` calls return no-op tracers).
+ *
+ * Implementation notes:
+ *   - The SDK packages (`@opentelemetry/sdk-node`, `@opentelemetry/exporter-trace-otlp-http`,
+ *     `@opentelemetry/resources`, `@opentelemetry/semantic-conventions`) are NOT a hard
+ *     dependency of the project — they are dynamically imported only when the env var is set.
+ *     This keeps `node_modules` lean for operators who don't run a collector.
+ *   - On init failure, we log once and stay no-op; the request path is never blocked.
+ *   - This is called once from `registerNodejs()` (the start of the Node.js startup chain).
+ *   - Honors the OTel-spec standard `OTEL_SDK_DISABLED=true` switch.
+ *
+ * @returns true iff the SDK was successfully initialized; false otherwise.
+ */
+export async function initOtel(): Promise<boolean> {
+  if (__otelInitAttempted) return __otelInitResult === true;
+  __otelInitAttempted = true;
+
+  const endpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim();
+  if (!endpoint) {
+    __otelInitResult = false;
+    return false;
+  }
+  if (!isOtelOptIn()) {
+    __otelInitResult = false;
+    return false;
+  }
+
+  try {
+    const [
+      { NodeSDK },
+      { OTLPTraceExporter },
+      { Resource },
+      { resourceFromAttributes },
+      { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION },
+    ] = await Promise.all([
+      import("@opentelemetry/sdk-node"),
+      import("@opentelemetry/exporter-trace-otlp-http"),
+      import("@opentelemetry/resources"),
+      import("@opentelemetry/resources"),
+      import("@opentelemetry/semantic-conventions"),
+    ]);
+
+    const serviceName = process.env.OTEL_SERVICE_NAME?.trim() || "omniroute";
+    const serviceVersion = process.env.npm_package_version ?? "unknown";
+    const resource = resourceFromAttributes
+      ? resourceFromAttributes({
+          [ATTR_SERVICE_NAME]: serviceName,
+          [ATTR_SERVICE_VERSION]: serviceVersion,
+        })
+      : new Resource({
+          [ATTR_SERVICE_NAME]: serviceName,
+          [ATTR_SERVICE_VERSION]: serviceVersion,
+        });
+
+    const sdk = new NodeSDK({
+      resource,
+      traceExporter: new OTLPTraceExporter({ url: `${endpoint.replace(/\/$/, "")}/v1/traces` }),
+    });
+    sdk.start();
+
+    // Stash SDK on globalThis so tests + graceful shutdown can flush it.
+    (globalThis as { __otelSdk?: { shutdown: () => Promise<void> } }).__otelSdk = {
+      shutdown: () => sdk.shutdown(),
+    };
+
+    console.log(
+      `[OTEL] OpenTelemetry SDK initialized (endpoint=${endpoint}, service=${serviceName})`
+    );
+    __otelInitResult = true;
+    return true;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[OTEL] OTel SDK init failed (continuing without tracing): ${msg}. To enable, install: @opentelemetry/sdk-node, @opentelemetry/exporter-trace-otlp-http, @opentelemetry/resources, @opentelemetry/semantic-conventions, @opentelemetry/sdk-trace-base`
+    );
+    __otelInitResult = false;
+    return false;
+  }
+}
+
+/**
+ * Initialize an OTel MeterProvider with a Prometheus exporter.
+ *
+ * This creates a `MeterProvider` backed by `PrometheusExporter` and
+ * registers it as the global meter provider via `@opentelemetry/api`.
+ * All subsequent `otelMetrics.getMeter(...)` calls (e.g. from the
+ * dispatch metrics bridge) will produce metrics that are scrape-able
+ * from the OTel Prometheus endpoint.
+ *
+ * Gated on `OTEL_EXPORTER_OTLP_ENDPOINT` being set (same as trace).
+ * On failure, stays no-op; the request path is never blocked.
+ *
+ * @returns true iff the meter SDK was successfully initialized.
+ */
+export async function initOtelMeter(): Promise<boolean> {
+  if (__otelMeterInitAttempted) return __otelMeterInitResult === true;
+  __otelMeterInitAttempted = true;
+
+  if (!isOtelOptIn()) {
+    __otelMeterInitResult = false;
+    return false;
+  }
+
+  try {
+    const [
+      { MeterProvider },
+      { PrometheusExporter },
+      api,
+    ] = await Promise.all([
+      import("@opentelemetry/sdk-metrics"),
+      import("@opentelemetry/exporter-prometheus"),
+      import("@opentelemetry/api"),
+    ]);
+
+    // Prometheus exporter exposes /metrics on its own HTTP server.
+    // Default port: 9464. Override via OTEL_EXPORTER_PROMETHEUS_PORT.
+    const port = Number.parseInt(
+      process.env.OTEL_EXPORTER_PROMETHEUS_PORT ?? "9464",
+      10,
+    );
+    const exporter = new PrometheusExporter({ port });
+
+    const meterProvider = new MeterProvider({
+      readers: [exporter],
+    });
+
+    api.metrics.setGlobalMeterProvider(meterProvider);
+
+    console.log(
+      `[OTEL] MeterProvider initialized (Prometheus exporter on :${port})`
+    );
+    __otelMeterInitResult = true;
+    return true;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[OTEL] MeterProvider init failed (continuing without metrics export): ${msg}. To enable, install: @opentelemetry/sdk-metrics, @opentelemetry/exporter-prometheus`
+    );
+    __otelMeterInitResult = false;
+    return false;
+  }
+}
+
+async function ensureSecrets(): Promise<void> {
+  let getPersistedSecret = (_key: string): string | null => null;
+  let persistSecret = (_key: string, _value: string): void => {};
+
+  try {
+    ({ getPersistedSecret, persistSecret } = await import("@/lib/db/secrets"));
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      "[STARTUP] Secret persistence unavailable; falling back to process-local secrets:",
+      msg
+    );
+  }
+
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET.trim() === "") {
+    const persisted = getPersistedSecret("jwtSecret");
+    if (persisted) {
+      process.env.JWT_SECRET = persisted;
+      console.log("[STARTUP] JWT_SECRET restored from persistent store");
+    } else {
+      const generated = toBase64(getRandomBytes(48));
+      process.env.JWT_SECRET = generated;
+      persistSecret("jwtSecret", generated);
+      console.log("[STARTUP] JWT_SECRET auto-generated and persisted (random 64-char secret)");
+    }
+  }
+
+  if (!process.env.API_KEY_SECRET || process.env.API_KEY_SECRET.trim() === "") {
+    const persisted = getPersistedSecret("apiKeySecret");
+    if (persisted) {
+      process.env.API_KEY_SECRET = persisted;
+    } else {
+      const generated = toHex(getRandomBytes(32));
+      process.env.API_KEY_SECRET = generated;
+      persistSecret("apiKeySecret", generated);
+      console.log(
+        "[STARTUP] API_KEY_SECRET auto-generated and persisted (random 64-char hex secret)"
+      );
+    }
+  }
+}
+
+/**
+ * Warm the model catalog's durable, apiKey-independent sub-caches at startup
+ * so real /v1/models traffic (any client, any API key) avoids paying their
+ * cold-build cost on first use. Fire-and-forget from the caller, non-fatal.
+ *
+ * getUnifiedModelsResponse()'s own top-level Response cache (`catalogCache`
+ * in catalog.ts) is keyed by prefix/isCodex/apiKey AND has only a 1.5s TTL
+ * (CATALOG_CACHE_TTL_MS — a burst-dedup window added for #6408 to coalesce
+ * concurrent SDK/dashboard requests, not a startup-warm cache). Warming that
+ * cache with an unauthenticated dummy request has essentially no lasting
+ * effect: real traffic almost never arrives within 1.5s of this warmup
+ * completing, regardless of whether its cache key happens to match a real
+ * client's apiKey. The one genuinely durable, apiKey-independent cost in the
+ * catalog build is getOpenRouterCatalog()'s 24h disk-cached network fetch
+ * (src/lib/catalog/openrouterCatalog.ts) — buildUnifiedModelsResponseCore()
+ * calls it unconditionally whenever an OpenRouter connection is configured,
+ * decoupled from the per-key Response cache entirely, so warming it directly
+ * here benefits every subsequent /v1/models request regardless of that
+ * request's own apiKey. Only fetched when an OpenRouter connection actually
+ * exists, so deployments that never use OpenRouter don't pay an unconditional
+ * third-party network call at every boot.
+ *
+ * Exported (rather than left inline in registerNodejs()) so it can be unit
+ * tested directly without exercising the rest of the startup sequence.
+ */
+export async function warmModelCatalogCache(): Promise<void> {
+  try {
+    const { getUnifiedModelsResponse } = await import("@/app/api/v1/models/catalog");
+    await getUnifiedModelsResponse(new Request("http://127.0.0.1/v1/models"));
+    console.log("[STARTUP] Model catalog cache warmed");
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Model catalog warmup failed (non-fatal):", msg);
+  }
+  try {
+    const [{ getProviderConnections }, { getOpenRouterCatalog }] = await Promise.all([
+      import("@/lib/db/providers"),
+      import("@/lib/catalog/openrouterCatalog"),
+    ]);
+    const openrouterConnections = await getProviderConnections({
+      provider: "openrouter",
+      isActive: true,
+    });
+    if (openrouterConnections.length > 0) {
+      await getOpenRouterCatalog();
+      console.log("[STARTUP] OpenRouter model catalog cache warmed");
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] OpenRouter catalog warmup failed (non-fatal):", msg);
+  }
+}
+
+/**
+ * #8530: enumerate existing combos whose name shadows a real model id and
+ * log a startup warning. Never rejects/throws — #6940 documents a combo
+ * named after a bare model id as the supported mechanism for per-model
+ * provider fallback, so a collision here is expected in some deployments;
+ * this only gives operators who hit it accidentally a signal.
+ *
+ * Exported (rather than left inline in registerNodejs()) so it can be unit
+ * tested directly without exercising the rest of the startup sequence.
+ */
+export async function scanComboModelNameCollisionsAtBoot(): Promise<void> {
+  try {
+    const [{ getCombos }, { scanCombosForModelCollisions }] = await Promise.all([
+      import("@/lib/db/combos"),
+      import("@/lib/combos/modelNameCollision"),
+    ]);
+    const collisions = scanCombosForModelCollisions(await getCombos());
+    if (collisions.length > 0) {
+      console.warn(
+        `[STARTUP] ${collisions.length} combo(s) share a name with a real model id (#8530) — ` +
+          "intentional per #6940 bare-model-id fallback, but confirm each is expected: " +
+          collisions.map((c) => `${c.comboName}→${c.providerId}/${c.modelId}`).join(", ")
+      );
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not scan combos for model-name collisions (non-fatal):", msg);
+  }
+}
+
+export async function registerNodejs(): Promise<void> {
+  // Rename the process title so OmniRoute is identifiable in ps/htop instead
+  // of the generic "next-server" standalone server name.
+  process.title = renameProcessTitle(process.title);
+
+  // Initialize proxy fetch patch FIRST (before any HTTP requests)
+  await import("@omniroute/open-sse/index.ts");
+  console.log("[STARTUP] Global fetch proxy patch initialized");
+
+  // Guarantee the SQLite singleton — including a sql.js WASM pre-init when
+  // both synchronous drivers (better-sqlite3, node:sqlite) are unavailable —
+  // is ready before ANY other startup step reaches getDbInstance(). This
+  // MUST run before ensureSecrets, clearStaleCrashCooldowns,
+  // getSettings, initAuditLog below: those all reach getDbInstance()
+  // transitively, and used to run ahead of this call (previously at the end
+  // of this function), throwing the misleading "sql.js WASM has not been
+  // pre-initialized yet" error for an existing DB file when both sync drivers
+  // failed (#7288 / #7494). ensureDbInitialized() itself is idempotent and
+  // caches the singleton, so every later getDbInstance() call below is a
+  // free no-op re-read of the same connection — no double-init cost.
+  await ensureDbReadyForBoot();
+
+  await ensureSecrets();
+  await Promise.all([
+    import("@/lib/env/runtimeEnv").then(({ enforceWebRuntimeEnv }) => enforceWebRuntimeEnv()),
+    import("@/lib/usage/migrations"),
+    import("@/lib/consoleInterceptor").then(({ initConsoleInterceptor }) =>
+      initConsoleInterceptor()
+    ),
+  ]);
+
+  // Clear stale transient connection cooldowns persisted from an unclean crash.
+  // A crash mid-burst can leave far-future `rate_limited_until` values in the DB
+  // that cause every connection to be skipped by getProviderCredentials(), making
+  // all subsequent requests time out at Bottleneck's maxWaitMs (120 s default).
+  // Terminal states (banned / expired / credits_exhausted) are intentionally kept.
+  // See: https://github.com/diegosouzapw/OmniRoute/issues/3625 (Part A)
+  try {
+    const { clearStaleCrashCooldowns } = await import("@/lib/db/providers");
+    const { cleared } = clearStaleCrashCooldowns();
+    if (cleared > 0) {
+      console.log(
+        `[STARTUP] Cleared ${cleared} stale transient connection cooldown(s) from prior crash (#3625)`
+      );
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not clear stale crash cooldowns (non-fatal):", msg);
+  }
+
+  await scanComboModelNameCollisionsAtBoot();
+
+  const [
+    { initGracefulShutdown },
+    { initApiBridgeServer },
+    { startBackgroundRefresh },
+    { ensureCloudSyncInitialized },
+    { startProviderLimitsSyncScheduler },
+    { getSettings },
+    { applyRuntimeSettings },
+    { startRuntimeConfigHotReload },
+    { startSpendBatchWriter },
+    { registerDefaultGuardrails },
+    { ensurePersistentManagementPasswordHash },
+    { skillExecutor },
+    { registerBuiltinSkills },
+  ] = await Promise.all([
+    import("@/lib/gracefulShutdown"),
+    import("@/lib/apiBridgeServer"),
+    import("@/domain/quotaCache"),
+    import("@/lib/initCloudSync"),
+    import("@/shared/services/providerLimitsSyncScheduler"),
+    import("@/lib/db/settings"),
+    import("@/lib/config/runtimeSettings"),
+    import("@/lib/config/hotReload"),
+    import("@/lib/spend/batchWriter"),
+    import("@/lib/guardrails"),
+    import("@/lib/auth/managementPassword"),
+    import("@/lib/skills/executor"),
+    import("@/lib/skills/builtins"),
+  ]);
+
+  // Proxy health scheduler (auto-removes dead proxies on interval)
+  await import("@/lib/proxyHealth/scheduler");
+
+  initGracefulShutdown();
+  initApiBridgeServer();
+  startSpendBatchWriter();
+  registerDefaultGuardrails();
+  registerBuiltinSkills(skillExecutor);
+  console.log("[STARTUP] Spend batch writer started");
+  console.log("[STARTUP] Guardrail registry initialized");
+  console.log("[STARTUP] Builtin skill handlers registered");
+  if (!isBackgroundServicesDisabled()) {
+    startBackgroundRefresh();
+    console.log("[STARTUP] Quota cache background refresh started");
+    startProviderLimitsSyncScheduler();
+    console.log("[STARTUP] Provider limits sync scheduler started");
+    const { startQuotaAutoPing } = await import("@/lib/services/quotaAutoPing");
+    startQuotaAutoPing();
+    console.log("[STARTUP] Quota auto-ping scheduler started (opt-in, no-op until enabled)");
+    const cloudSyncInitialized = await ensureCloudSyncInitialized();
+    console.log(
+      `[STARTUP] Cloud/model sync background bootstrap ${cloudSyncInitialized ? "initialized" : "skipped"}`
+    );
+    const { initBatchProcessor } = await import("@omniroute/open-sse/services/batchProcessor");
+    initBatchProcessor();
+    console.log("[STARTUP] Batch processor started");
+  }
+
+  try {
+    const [
+      { migrateCodexConnectionDefaultsFromLegacySettings },
+      { startSessionAccountAffinityCleanup },
+      { seedDefaultModelAliases },
+    ] = await Promise.all([
+      import("@/lib/providers/codexConnectionDefaults"),
+      import("@/lib/db/sessionAccountAffinity"),
+      import("@/lib/modelAliasSeed"),
+    ]);
+    let settings = await getSettings();
+    const passwordState = await ensurePersistentManagementPasswordHash({
+      logger: console,
+      settings,
+      source: "startup",
+    });
+    settings = passwordState.settings;
+    const runtimeChanges = await applyRuntimeSettings(settings, { force: true, source: "startup" });
+    if (runtimeChanges.length > 0) {
+      console.log(
+        `[STARTUP] Runtime settings hydrated: ${runtimeChanges
+          .map((entry) => entry.section)
+          .join(", ")}`
+      );
+    }
+
+    // Restore Global System Prompt into in-memory config (#2468/#2470)
+    if (settings.systemPrompt) {
+      const { setSystemPromptConfig } =
+        await import("@omniroute/open-sse/services/systemPrompt.ts");
+      setSystemPromptConfig(settings.systemPrompt);
+      console.log("[STARTUP] Global System Prompt restored from settings");
+    }
+
+    // Restore the proxy-level Thinking-Budget config (#5312 RC-A). It lives in
+    // `settings.thinkingBudget` and is NOT covered by applyRuntimeSettings, so
+    // without this the dashboard mode (auto/custom/adaptive) silently reverts to
+    // the passthrough default on every restart. Previously this was only wired into
+    // the unused `server-init.ts`, so it never ran in production.
+    const { hydrateThinkingBudgetConfig } = await import(
+      "@omniroute/open-sse/services/thinkingBudget.ts"
+    );
+    if (hydrateThinkingBudgetConfig(settings)) {
+      console.log("[STARTUP] Thinking-Budget config restored from settings");
+    }
+
+    const seededModelAliases = await seedDefaultModelAliases();
+    console.log(
+      `[STARTUP] Model alias seed: applied=${seededModelAliases.applied.length}, skipped=${seededModelAliases.skipped.length}, removed=${seededModelAliases.removed.length}, failed=${seededModelAliases.failed.length}`
+    );
+    startSessionAccountAffinityCleanup();
+
+    const migration = await migrateCodexConnectionDefaultsFromLegacySettings();
+    if (migration.migrated) {
+      console.log(
+        `[STARTUP] Migrated Codex connection defaults for ${migration.updatedConnectionIds.length} connection(s)`
+      );
+      if (settings.cloudEnabled === true) {
+        const [{ syncToCloud }, { getConsistentMachineId }] = await Promise.all([
+          import("@/lib/cloudSync"),
+          import("@/shared/utils/machineId"),
+        ]);
+        const machineId = await getConsistentMachineId();
+        await syncToCloud(machineId);
+        console.log("[STARTUP] Synced migrated Codex connection defaults to cloud");
+      }
+    }
+
+    startRuntimeConfigHotReload();
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not restore runtime settings:", msg);
+  }
+
+  // Proactively start the credential-health sweep at boot so stale web-session
+  // connections (cookies that expired overnight) get re-probed and recovered on
+  // startup — instead of staying red until the first real request lazily imports
+  // the on-demand credentialGate. Idempotent; self-disables via
+  // OMNIROUTE_DISABLE_CREDENTIAL_HEALTH_CHECK and its cadence is tunable via
+  // CREDENTIAL_HEALTH_CHECK_INTERVAL. NOTE: this MUST live here (the real Next.js
+  // instrumentation startup), NOT in the unused src/server-init.ts.
+  try {
+    const { initCredentialHealthCheck } = await import("@/lib/credentialHealth/scheduler");
+    initCredentialHealthCheck();
+    console.log("[STARTUP] Credential health scheduler started");
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not start credential health scheduler:", msg);
+  }
+
+  try {
+    const { initAuditLog, cleanupExpiredLogs } = await import("@/lib/compliance/index");
+    initAuditLog();
+    console.log("[COMPLIANCE] Audit log table initialized");
+
+    const cleanup = await cleanupExpiredLogs();
+    if (
+      cleanup.deletedUsage ||
+      cleanup.deletedCallLogs ||
+      cleanup.deletedProxyLogs ||
+      cleanup.deletedRequestDetailLogs ||
+      cleanup.deletedAuditLogs ||
+      cleanup.deletedMcpAuditLogs
+    ) {
+      console.log("[COMPLIANCE] Expired log cleanup:", cleanup);
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[COMPLIANCE] Could not initialize audit log:", msg);
+  }
+
+  // Storage-configured scheduled VACUUM (#4437): registers the timer from
+  // Settings > System & Storage and persists lastVacuumAt for the UI.
+  try {
+    const { initVacuumScheduler } = await import("@/lib/db/vacuumScheduler");
+    initVacuumScheduler();
+    console.log("[STARTUP] Scheduled VACUUM initialized (#4437)");
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[STARTUP] Could not initialize vacuum scheduler (non-fatal):", msg);
+  }
+
+  // Warm the model catalog's durable, apiKey-independent sub-caches at
+  // startup — see warmModelCatalogCache() for why the top-level Response
+  // cache alone doesn't deliver this. Fire-and-forget, non-fatal.
+  void warmModelCatalogCache();
+
+  if (!isBackgroundServicesDisabled()) {
+    // All services are independent — run in parallel for faster cold start.
+    await Promise.allSettled([
+      import("@/lib/services/bootstrap")
+        .then(async (m) => {
+          await m.bootstrapEmbeddedServices();
+          console.log("[STARTUP] Embedded services bootstrap complete");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Embedded services bootstrap failed (non-fatal):", msg);
+        }),
+
+      import("@/lib/services/embedWsProxy")
+        .then((m) => m.initEmbedWsProxy())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Embed WS proxy failed to start (non-fatal):", msg);
+        }),
+
+      import("@omniroute/open-sse/services/autoRefreshDaemon")
+        .then((m) => m.autoRefreshDaemon.start())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Auto-refresh daemon failed to start (non-fatal):", msg);
+        }),
+
+      // Proactive connection-cooldown recovery (#8): re-validate connections whose
+      // transient `rate_limited_until` window has elapsed OUTSIDE the request hot path,
+      // so the first request after a cooldown does not pay the probe latency.
+      import("@/lib/quota/connectionRecovery")
+        .then((m) => m.initConnectionRecoveryScheduler())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Connection recovery scheduler failed to start (non-fatal):", msg);
+        }),
+
+      // Arena ELO sync: model intelligence from the Arena AI leaderboard, powering the
+      // Free Provider Rankings page. On by default; non-blocking, never fatal.
+      import("@/lib/arenaEloSync")
+        .then(async (m) => {
+          const started = await m.initArenaEloSync();
+          if (started) console.log("[STARTUP] Arena ELO sync initialized");
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Arena ELO sync failed to start (non-fatal):", msg);
+        }),
+
+      // Pricing sync: opt-in external pricing data (self-gated by PRICING_SYNC_ENABLED inside
+      // initPricingSync). Non-blocking, never fatal.
+      import("@/lib/pricingSync")
+        .then((m) => m.initPricingSync())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] Pricing sync failed to start (non-fatal):", msg);
+        }),
+
+      // models.dev capability sync: opt-in via Settings > AI (self-gated by
+      // settings.modelsDevSyncEnabled inside initModelsDevSync). Non-blocking, never fatal.
+      import("@/lib/modelsDevSync")
+        .then((m) => m.initModelsDevSync())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] models.dev sync failed to start (non-fatal):", msg);
+        }),
+
+      // Context-window self-correction (5004): periodically reconcile provider-declared
+      // windows (from /models discovery) into auto:discovery overrides. Never fatal.
+      import("@/lib/contextWindowResolver")
+        .then((m) => m.startContextWindowReconcile())
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn("[STARTUP] context-window reconcile failed to start (non-fatal):", msg);
+        }),
+    ]);
+
+    // Real-time dashboard WebSocket daemon (port 20129): powers Combo Studio Live,
+    // the Home live-pulse, and Live Compression. liveServer.ts auto-starts the
+    // daemon on import (gated by OMNIROUTE_ENABLE_LIVE_WS, default ON) — but NOTHING
+    // imported it in the packaged standalone/PM2 runtime. Only the unused
+    // `server-init.ts` and a dev-only helper script (`scripts/start-ws-server.mjs`)
+    // ever pulled it into a module graph, so in the published `omniroute` bin the
+    // daemon never bound its port and every live dashboard reported "Live disabled —
+    // WebSocket disconnected". Importing it here (the instrumentation hook that DOES
+    // run in standalone) fires that flag-gated auto-start. Side-effect import + the
+    // module's own `.catch` keep it non-fatal.
+    try {
+      await import("@/server/ws/liveServer");
+      console.log("[STARTUP] Live dashboard WebSocket daemon bootstrap invoked");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[STARTUP] Live dashboard WebSocket daemon failed to start (non-fatal):", msg);
+    }
+
+    // Context-window self-correction (5004): periodically reconcile provider-declared
+    // windows (from /models discovery) into auto:discovery overrides. Reuses already-synced
+    // data (no new fetch); disable via CONTEXT_WINDOW_RECONCILE_INTERVAL=0. Never fatal.
+    try {
+      const { startContextWindowReconcile } = await import("@/lib/contextWindowResolver");
+      startContextWindowReconcile();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[STARTUP] context-window reconcile failed to start (non-fatal):", msg);
+    }
+
+    // TV6 typed memory decay: optional periodic sweep of decayed episodic memories. Doubly
+    // opt-in (no-op unless MEMORY_TYPED_DECAY_ENABLED=true AND
+    // MEMORY_TYPED_DECAY_SWEEP_INTERVAL>0). Never deletes by default. Never fatal.
+    try {
+      const { startMemoryDecaySweep } = await import("@/lib/memory/typedDecay");
+      startMemoryDecaySweep();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[STARTUP] memory decay sweep failed to start (non-fatal):", msg);
+    }
+  }
+
+  markServerReady();
+}

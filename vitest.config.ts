@@ -1,0 +1,69 @@
+import { defineConfig } from "vitest/config";
+import react from "@vitejs/plugin-react";
+import path from "path";
+
+export default defineConfig({
+  test: {
+    environment: "jsdom",
+    globals: true,
+    setupFiles: ["./tests/_setup/vitestUiPolyfills.ts"],
+    pool: "threads",
+    maxWorkers: 20,
+    fileParallelism: true,
+    maxConcurrency: 20,
+    testTimeout: 20000,
+    hookTimeout: 10000,
+    env: {
+      DISABLE_SQLITE_AUTO_BACKUP: "true",
+    },
+    environmentMatchGlobs: [
+      ["tests/unit/**/*.test.ts", "node"],
+      ["tests/unit/**/*.test.tsx", "node"],
+      ["tests/e2e/**/*.ts", "node"],
+      ["open-sse/**/__tests__/**/*.test.ts", "node"],
+      ["open-sse/services/**/__tests__/**/*.test.ts", "node"],
+    ],
+    include: [
+      "src/app/**/dashboard/cache/__tests__/**/*.test.tsx",
+      "src/app/**/dashboard/endpoint/__tests__/**/*.test.tsx",
+      "src/app/**/dashboard/providers/**/__tests__/**/*.test.tsx",
+      "src/app/**/dashboard/webhooks/__tests__/**/*.test.tsx",
+      "src/app/**/dashboard/discovery/__tests__/**/*.test.tsx",
+      "src/shared/components/**/*.test.tsx",
+      "src/shared/hooks/__tests__/**/*.test.tsx",
+      "src/lib/memory/__tests__/**/*.test.ts",
+      "src/lib/skills/__tests__/**/*.test.ts",
+      "src/lib/resilience/__tests__/**/*.test.ts",
+      "tests/unit/encryption.test.ts",
+      "tests/unit/**/*.test.ts",
+      "tests/unit/**/*.test.tsx",
+      "open-sse/**/__tests__/**/*.test.ts",
+      "open-sse/services/**/__tests__/**/*.test.ts",
+      "src/sse/handlers/**/__tests__/**/*.test.ts",
+      "tests/e2e/ecosystem.test.ts",
+      "tests/e2e/protocol-clients.test.ts",
+      "tests/e2e/health.e2e.ts",
+      "tests/e2e/rate-limit.e2e.ts",
+      "tests/e2e/quota-store.e2e.ts",
+      "tests/e2e/management-password.e2e.ts",
+    ],
+    exclude: [
+      "**/node_modules/**",
+      "**/.git/**",
+      "open-sse/services/autoCombo/__tests__/providerDiversity.test.ts",
+    ],
+    coverage: {
+      reportsDirectory: "coverage",
+    },
+  },
+  plugins: [react()],
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+      // Mirrors tsconfig paths. Without it, a UI test importing from open-sse
+      // resolves to undefined instead of failing loudly — which silently made
+      // every provider look credentialed in the free-tier card tests.
+      "@omniroute/open-sse": path.resolve(__dirname, "./open-sse"),
+    },
+  },
+});
