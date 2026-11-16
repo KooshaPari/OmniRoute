@@ -1,0 +1,71 @@
+import { createHash, createHmac } from "node:crypto";
+import nodeMachineId from "node-machine-id";
+import { createLogger } from "@/shared/utils/logger";
+
+const log = createLogger("auth:machine-token");
+let fallbackLogged = false;
+
+let machineIdSync: (original?: boolean) => string;
+try {
+  machineIdSync = nodeMachineId.machineIdSync;
+} catch (err) {
+  if (!fallbackLogged) {
+    fallbackLogged = true;
+    log.error(
+      { err },
+      "machineToken: node-machine-id unavailable — HMAC salt falls back to empty string (security-relevant, all tokens become constant-keyed)"
+    );
+  }
+  machineIdSync = () => "";
+}
+
+const BUILTIN_DEFAULT_SALT = "omniroute-cli-auth-v1";
+
+function getActiveSalt(): string {
+  return process.env.OMNIROUTE_CLI_SALT || BUILTIN_DEFAULT_SALT;
+}
+
+function deriveToken(rawId: string, salt: string): string {
+  return createHmac("sha256", rawId).update(salt).digest("hex");
+}
+
+let cached: string | null = null;
+let cachedSalt: string | null = null;
+
+export function getMachineTokenSync(salt?: string): string {
+  const activeSalt = salt ?? getActiveSalt();
+  try {
+    // machineIdSync(true) returns the original unhashed hardware ID.
+    const rawId = machineIdSync(true);
+    if (activeSalt === cachedSalt && cached !== null) return cached;
+    const token = deriveToken(rawId, activeSalt);
+    if (!salt) {
+      cached = token;
+      cachedSalt = activeSalt;
+    }
+    return token;
+  } catch (err) {
+    log.error(
+      { err },
+      "machineToken.getMachineTokenSync: deriveToken failed — returning empty string (security-relevant)"
+    );
+    return "";
+  }
+}
+
+export function getLegacyCliTokenSync(salt?: string): string {
+  const activeSalt = salt ?? getActiveSalt();
+  try {
+    const machineId = machineIdSync();
+    return createHash("sha256")
+      .update(machineId + activeSalt)
+      .digest("hex")
+      .substring(0, 32);
+  } catch (err) {
+    log.error(
+      { err },
+      "machineToken.getLegacyCliTokenSync: hash derivation failed — returning empty string (security-relevant)"
+    );
+    return "";
+  }
+}
